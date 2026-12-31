@@ -51,6 +51,158 @@ window.HDMaps = {
     return list;
   },
 
+  MAX_ZIP_MILES: 25,
+  _zipCenters: {},
+
+  parseAddressHints(query) {
+    const text = String(query || "").trim();
+    const zipMatch =
+      text.match(/\b(?:OR|Oregon)\s+(\d{5})(?:-\d{4})?\b/i) ||
+      text.match(/\b(\d{5})(?:-\d{4})?\s*$/);
+    const zip = zipMatch ? zipMatch[1] : "";
+    const house = this.typedHouseNumber(text);
+    let city = "";
+    const commaCity = text.match(/,\s*([^,]+?)\s*,\s*(?:OR|Oregon)\b/i);
+    if (commaCity) city = commaCity[1].trim();
+    else {
+      const loose = text.match(/,\s*([^,]+?)\s+(?:OR|Oregon)\b/i);
+      if (loose) city = loose[1].replace(/\b\d{5}(?:-\d{4})?\b/g, "").trim();
+    }
+    if (/^(?:OR|Oregon)?\s*-?\s*\d+$/i.test(city)) city = "";
+    return { zip, city, house, text };
+  },
+
+  normPlace(value) {
+    return String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  },
+
+  milesBetween(a, b) {
+    if (!a || !b || a.lat == null || b.lat == null || a.lng == null || b.lng == null) return Infinity;
+    const toRad = (deg) => (Number(deg) * Math.PI) / 180;
+    const dLat = toRad(b.lat - a.lat);
+    const dLng = toRad(b.lng - a.lng);
+    const lat1 = toRad(a.lat);
+    const lat2 = toRad(b.lat);
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2;
+    return 2 * 3958.8 * Math.asin(Math.min(1, Math.sqrt(h)));
+  },
+
+  componentValue(components, type, field) {
+    const list = components || [];
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i];
+      if ((c.types || []).indexOf(type) >= 0) return String(c[field] || c.long_name || c.short_name || "");
+    }
+    return "";
+  },
+
+  readLatLng(loc) {
+    if (!loc) return { lat: null, lng: null };
+    const lat = typeof loc.lat === "function" ? loc.lat() : loc.lat;
+    const lng = typeof loc.lng === "function" ? loc.lng() : loc.lng;
+    return { lat: Number(lat), lng: Number(lng) };
+  },
+
+  readGoogleResult(result) {
+    const comps = (result && result.address_components) || [];
+    const point = this.readLatLng(result && result.geometry && result.geometry.location);
+    const zipRaw = this.componentValue(comps, "postal_code", "short_name");
+    const city =
+      this.componentValue(comps, "locality", "long_name") ||
+      this.componentValue(comps, "postal_town", "long_name") ||
+      this.componentValue(comps, "sublocality", "long_name");
+    return {
+      lat: point.lat,
+      lng: point.lng,
+      label: (result && result.formatted_address) || "",
+      zip: zipRaw ? zipRaw.slice(0, 5) : "",
+      city,
+      house: this.componentValue(comps, "street_number", "short_name"),
+      route: this.componentValue(comps, "route", "long_name"),
+      types: (result && result.types) || [],
+      locationType: (result && result.geometry && result.geometry.location_type) || "",
+      partial: !!(result && result.partial_match),
+    };
+  },
+
+  readNominatimResult(hit) {
+    const addr = (hit && hit.address) || {};
+    const zipRaw = String(addr.postcode || "");
+    return {
+      lat: parseFloat(hit && hit.lat),
+      lng: parseFloat(hit && hit.lon),
+      label: (hit && hit.display_name) || "",
+      zip: zipRaw ? zipRaw.slice(0, 5) : "",
+      city: addr.city || addr.town || addr.village || addr.hamlet || addr.municipality || "",
+      house: addr.house_number || "",
+      route: addr.road || "",
+      types: hit && hit.type ? [hit.type] : [],
+      locationType: "",
+      partial: false,
+    };
+  },
+
+  resultConflicts(hit, hints, zipCenter) {
+    const want = hints || {};
+    if (!hit || !isFinite(hit.lat) || !isFinite(hit.lng)) return "That address could not be placed on the map.";
+    if (want.zip && hit.zip && hit.zip !== want.zip) {
+      return "The map match is in ZIP " + hit.zip + ", not " + want.zip + ".";
+    }
+    if (want.zip && zipCenter && isFinite(zipCenter.lat)) {
+      const miles = this.milesBetween(hit, zipCenter);
+      if (miles > this.MAX_ZIP_MILES) {
+        return "The map match is about " + Math.round(miles) + " miles from ZIP " + want.zip + ".";
+      }
+    }
+    const types = hit.types || [];
+    const streetLevel = types.indexOf("street_address") >= 0 || types.indexOf("premise") >= 0 || !!hit.house;
+    if (want.house && !streetLevel && (types.indexOf("route") >= 0 || types.indexOf("highway") >= 0 || !hit.house)) {
+      if (want.zip || want.city) return "The map matched the highway, not the street number.";
+    }
+    if (want.city && hit.city && this.normPlace(hit.city) !== this.normPlace(want.city)) {
+      if (!(want.zip && hit.zip === want.zip)) {
+        return "The map match is in " + hit.city + ", not " + want.city + ".";
+      }
+    }
+    return "";
+  },
+
+  scoreHit(hit, hints) {
+    const want = hints || {};
+    let score = 0;
+    if (want.zip && hit.zip === want.zip) score += 100;
+    if (want.city && hit.city && this.normPlace(hit.city) === this.normPlace(want.city)) score += 40;
+    if (want.house && hit.house && String(hit.house) === String(want.house)) score += 50;
+    const types = hit.types || [];
+    if (types.indexOf("street_address") >= 0 || types.indexOf("premise") >= 0) score += 30;
+    if (hit.locationType === "ROOFTOP") score += 20;
+    else if (hit.locationType === "RANGE_INTERPOLATED") score += 12;
+    if (types.length === 1 && types[0] === "route") score -= 40;
+    if (hit.partial) score -= 2;
+    return score;
+  },
+
+  pickBestHit(hits, hints, zipCenter) {
+    const ranked = (hits || [])
+      .map((hit) => ({ hit, conflict: this.resultConflicts(hit, hints, zipCenter) }))
+      .filter((row) => !row.conflict)
+      .sort((a, b) => this.scoreHit(b.hit, hints) - this.scoreHit(a.hit, hints));
+    return ranked.length ? ranked[0].hit : null;
+  },
+
+  mismatchError(hints, detail) {
+    const where = [hints && hints.city, hints && hints.zip].filter(Boolean).join(" ");
+    const err = new Error(
+      "Could not confirm that address" +
+        (where ? " in " + where : "") +
+        ". " +
+        (detail || "The map match did not agree with the city or ZIP.") +
+        " Check the street, city, and ZIP, then calculate the route again."
+    );
+    err.mismatch = true;
+    return err;
+  },
+
   async ensureGoogle(key) {
     if (!key) return false;
     if (window.google && window.google.maps && window.google.maps.DirectionsService) return true;
@@ -73,19 +225,44 @@ window.HDMaps = {
     return this._googleLoading;
   },
 
-  geocodeNominatim(address) {
-    const q = this.oregonizeQuery(address);
+  nominatimSearch(query, limit) {
+    const q = this.oregonizeQuery(query);
     const url =
-      "https://nominatim.openstreetmap.org/search?format=json&limit=1&addressdetails=1&countrycodes=us" +
+      "https://nominatim.openstreetmap.org/search?format=json&limit=" + encodeURIComponent(limit || 5) +
+      "&addressdetails=1&countrycodes=us" +
       "&viewbox=" + encodeURIComponent(this.OR_VIEWBOX) +
       "&bounded=1&q=" + encodeURIComponent(q);
     return fetch(url, { headers: { Accept: "application/json" } }).then((res) => {
       if (!res.ok) throw new Error("Geocoder unavailable (" + res.status + ")");
       return res.json();
-    }).then((data) => {
-      if (!data || !data[0]) throw new Error("Could not find that address. Check spelling and try again.");
-      return { lat: parseFloat(data[0].lat), lng: parseFloat(data[0].lon), label: data[0].display_name };
     });
+  },
+
+  async zipCenterNominatim(zip) {
+    const key = "osm:" + zip;
+    if (this._zipCenters[key]) return this._zipCenters[key];
+    const data = await this.nominatimSearch(zip + " Oregon", 1);
+    if (!data || !data[0]) return null;
+    const center = { lat: parseFloat(data[0].lat), lng: parseFloat(data[0].lon) };
+    this._zipCenters[key] = center;
+    return center;
+  },
+
+  async geocodeNominatim(address) {
+    const hints = this.parseAddressHints(address);
+    const data = await this.nominatimSearch(address, 5);
+    if (!data || !data.length) throw new Error("Could not find that address. Check spelling and try again.");
+    const hits = data.map((row) => this.readNominatimResult(row));
+    let zipCenter = null;
+    if (hints.zip) {
+      try { zipCenter = await this.zipCenterNominatim(hints.zip); } catch (e) { zipCenter = null; }
+    }
+    const best = this.pickBestHit(hits, hints, zipCenter);
+    if (!best) {
+      const detail = this.resultConflicts(hits[0], hints, zipCenter);
+      throw this.mismatchError(hints, detail);
+    }
+    return { lat: best.lat, lng: best.lng, label: best.label };
   },
 
   suggestNominatim(query) {
@@ -216,26 +393,86 @@ window.HDMaps = {
     });
   },
 
-  geocodeGoogle(address) {
+  googleBounds() {
+    return new google.maps.LatLngBounds(
+      { lat: 42.35 - 1.15, lng: -122.87 - 1.5 },
+      { lat: 42.35 + 1.15, lng: -122.87 + 1.5 }
+    );
+  },
+
+  googleGeocodeRequest(request) {
     return new Promise((resolve, reject) => {
       const geocoder = new google.maps.Geocoder();
-      geocoder.geocode({
-        address: this.oregonizeQuery(address),
-        componentRestrictions: { country: "US", administrativeArea: "Oregon" },
-        bounds: new google.maps.LatLngBounds(
-          { lat: 42.35 - 1.15, lng: -122.87 - 1.5 },
-          { lat: 42.35 + 1.15, lng: -122.87 + 1.5 }
-        ),
-        region: "us",
-      }, (results, status) => {
-        if (status === "OK" && results[0]) {
-          const loc = results[0].geometry.location;
-          resolve({ lat: loc.lat(), lng: loc.lng(), label: results[0].formatted_address });
-        } else {
-          reject(new Error("Google Geocoding: " + status));
-        }
+      geocoder.geocode(request, (results, status) => {
+        if (status === "OK" && results && results.length) resolve(results);
+        else if (status === "ZERO_RESULTS") resolve([]);
+        else reject(new Error("Google Geocoding: " + status));
       });
     });
+  },
+
+  async zipCenterGoogle(zip) {
+    const key = "g:" + zip;
+    if (this._zipCenters[key]) return this._zipCenters[key];
+    const results = await this.googleGeocodeRequest({
+      address: zip,
+      componentRestrictions: { country: "US", postalCode: zip },
+      region: "us",
+    });
+    if (!results.length) return null;
+    const point = this.readLatLng(results[0].geometry && results[0].geometry.location);
+    if (!isFinite(point.lat) || !isFinite(point.lng)) return null;
+    this._zipCenters[key] = point;
+    return point;
+  },
+
+  async geocodeGoogle(address) {
+    const hints = this.parseAddressHints(address);
+    const base = {
+      address: this.oregonizeQuery(address),
+      bounds: this.googleBounds(),
+      region: "us",
+    };
+    const restricted = {
+      country: "US",
+      administrativeArea: "Oregon",
+    };
+    if (hints.zip) restricted.postalCode = hints.zip;
+    if (hints.city) restricted.locality = hints.city;
+
+    const collected = [];
+    const tries = [];
+    if (hints.zip || hints.city) {
+      tries.push(Object.assign({}, base, { componentRestrictions: restricted }));
+    }
+    tries.push(Object.assign({}, base, {
+      componentRestrictions: { country: "US", administrativeArea: "Oregon" },
+    }));
+
+    let lastError = null;
+    let zipCenter = null;
+    if (hints.zip) {
+      try { zipCenter = await this.zipCenterGoogle(hints.zip); } catch (e) { zipCenter = null; }
+    }
+
+    for (let i = 0; i < tries.length; i++) {
+      try {
+        const results = await this.googleGeocodeRequest(tries[i]);
+        results.forEach((row) => collected.push(this.readGoogleResult(row)));
+        const best = this.pickBestHit(collected, hints, zipCenter);
+        if (best) return { lat: best.lat, lng: best.lng, label: best.label };
+      } catch (err) {
+        lastError = err;
+      }
+    }
+
+    if (collected.length) {
+      const detail = this.resultConflicts(collected[0], hints, zipCenter) ||
+        "The map match did not agree with the city or ZIP.";
+      throw this.mismatchError(hints, detail);
+    }
+    if (lastError) throw lastError;
+    throw new Error("Google Geocoding: ZERO_RESULTS");
   },
 
   routeGoogle(from, to) {
@@ -291,6 +528,7 @@ window.HDMaps = {
           this.lastRoute = { from, to, ...r };
           return this.lastRoute;
         } catch (err) {
+          if (err && err.mismatch) throw err;
           console.warn("Google routing failed, falling back to OSM", err);
         }
       }
